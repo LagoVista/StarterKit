@@ -3,6 +3,7 @@
 // IndexVersion: 2
 // --- END CODE INDEX META ---
 using LagoVista.Core.Models;
+using LagoVista.Core.Models.UIMetaData;
 using LagoVista.Core;
 using LagoVista.IoT.Billing;
 using LagoVista.IoT.Deployment.Admin;
@@ -245,28 +246,68 @@ namespace LagoVista.IoT.StarterKit.Managers
 
         public async Task<Subscription> AddTrialSubscriptionAsync(EntityHeader org, EntityHeader user, UtcTimestamp createTimeStamp)
         {
-            var timeStamp = UtcTimestamp.Now;
+            // Normal customer initialization may resume after the free subscription was
+            // created. Reuse the organization's existing free/trial account rather than
+            // creating another subscription or selecting another tenant's account.
+            var subscriptions = await _subscriptionMgr.GetSubscriptionsForOrgAsync(new ListRequest { PageSize = 100 }, org, user);
+            if (!subscriptions.Successful)
+                throw new InvalidOperationException("Could not load subscriptions for organization initialization.");
 
-            var subscription = new Subscription()
+            var existing = subscriptions.Model.SingleOrDefault(s => s.Key == "freesubscription")
+                ?? subscriptions.Model.SingleOrDefault(s => s.Key == Subscription.SubscriptionKey_Trial);
+            Subscription subscription;
+            if (existing != null)
             {
-                Id = GuidString36.Factory(),
-                OwnerOrganization = org,
-                Name = "Free Subscription",
-                Key = "freesubscription",
-                Status = Subscription.Status_TrialAccount,
-                IsTrial = true,
-                Start = CalendarDate.Today(),
-                IsActive = true,
-                ActiveDate = CalendarDate.Today(),
-                CreatedBy = user,
-                CreationDate = timeStamp,
-                LastUpdatedBy = user,
-                LastUpdatedDate = timeStamp,
-            };
+                subscription = await _subscriptionMgr.GetSubscriptionAsync(existing.Id, org, user);
+                if (subscription == null)
+                    throw new InvalidOperationException("Existing organization subscription could not be loaded.");
+            }
+            else
+            {
+                if (subscriptions.HasMoreRecords)
+                    throw new InvalidOperationException("Could not establish whether an existing free subscription is present.");
 
-            _subscriptionMgr.IsForInitialization = true;
-            await this._subscriptionMgr.AddSubscriptionAsync(subscription, org, user);
-            _subscriptionMgr.IsForInitialization = false;
+                var timeStamp = UtcTimestamp.Now;
+                subscription = new Subscription()
+                {
+                    Id = GuidString36.Factory(),
+                    OwnerOrganization = org,
+                    Name = "Free Subscription",
+                    Key = "freesubscription",
+                    Status = Subscription.Status_TrialAccount,
+                    IsTrial = true,
+                    Start = CalendarDate.Today(),
+                    IsActive = true,
+                    ActiveDate = CalendarDate.Today(),
+                    CreatedBy = user,
+                    CreationDate = timeStamp,
+                    LastUpdatedBy = user,
+                    LastUpdatedDate = timeStamp,
+                };
+
+                _subscriptionMgr.IsForInitialization = true;
+                try
+                {
+                    var addResult = await _subscriptionMgr.AddSubscriptionAsync(subscription, org, user);
+                    if (!addResult.Successful)
+                        throw new InvalidOperationException("Could not initialize free subscription: " + addResult.ErrorMessage);
+                }
+                finally
+                {
+                    _subscriptionMgr.IsForInitialization = false;
+                }
+            }
+
+            var organization = await _orgRepo.GetOrganizationAsync(org.Id);
+            if (organization == null)
+                throw new InvalidOperationException("Organization could not be loaded while assigning its default subscription.");
+
+            // Do not change an existing default or introduce any payment-policy changes.
+            if (EntityHeader.IsNullOrEmpty(organization.DefaultSubscription))
+            {
+                organization.DefaultSubscription = EntityHeader.Create(subscription.Id.ToString(), subscription.Name);
+                await _orgRepo.UpdateOrganizationAsync(organization);
+            }
 
             return subscription;
         }
